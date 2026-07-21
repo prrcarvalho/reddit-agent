@@ -45,6 +45,24 @@ func TestParsePageReconstructsPostAndCommentTree(t *testing.T) {
 	if p := got.Placeholders[0]; p.ParentID != "t1_parent" || p.Cursor != "cursor-one" || p.Depth != 1 || !strings.Contains(p.Path, "/more-comments/") {
 		t.Fatalf("placeholder = %#v", p)
 	}
+	if len(got.Traversal) != 3 || got.Traversal[0].Comment == nil || got.Traversal[0].Comment.ID != "t1_parent" || got.Traversal[1].Comment == nil || got.Traversal[1].Comment.ID != "t1_child" || got.Traversal[2].Placeholder == nil || got.Traversal[2].Placeholder.ParentID != "t1_parent" {
+		t.Fatalf("Traversal = %#v, want parent, child, then inline continuation", got.Traversal)
+	}
+}
+
+func TestParsePageUsesPostTotalWhenFocusedTreeOmitsTotal(t *testing.T) {
+	t.Parallel()
+	body := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="6">` +
+		`<shreddit-comment-tree post-id="t3_abc123">` +
+		`<shreddit-comment thingid="t1_parent" parentid="t1_ancestor" depth="4"><shreddit-comment thingid="t1_reply" parentid="t1_parent" depth="5"></shreddit-comment></shreddit-comment>` +
+		`</shreddit-comment-tree></shreddit-post>`
+	got, err := ParsePage(strings.NewReader(body), "https://www.reddit.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DeclaredTotal != 6 || !got.DeclaredTotalKnown || len(got.Comments) != 2 || got.Comments[0].ParentID != "t1_ancestor" || got.Comments[0].Depth != 4 || got.Comments[1].ParentID != "t1_parent" || got.Comments[1].Depth != 5 {
+		t.Fatalf("ParsePage()=%#v", got)
+	}
 }
 
 func TestParseFragmentAttachesRootToPlaceholderParent(t *testing.T) {

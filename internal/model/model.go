@@ -35,10 +35,18 @@ type Placeholder struct {
 	Order    int    `json:"order"`
 }
 
+// TraversalItem preserves the upstream tree position shared by comments and
+// continuation markers. Exactly one field is populated.
+type TraversalItem struct {
+	Comment     *Comment
+	Placeholder *Placeholder
+}
+
 type ParseResult struct {
 	Post               Post
 	Comments           []Comment
 	Placeholders       []Placeholder
+	Traversal          []TraversalItem
 	DeclaredTotal      int
 	DeclaredTotalKnown bool
 }

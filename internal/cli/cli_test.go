@@ -68,8 +68,8 @@ func TestThreadFetchSchemaDescribesPartialFailureEnvelope(t *testing.T) {
 		t.Fatalf("partial failure contract = %#v", partial)
 	}
 	wantBounds := map[string]string{
-		"max_comments": "durable unique-comment corpus across all requested sorts",
-		"max_requests": "continuation POSTs shared across all requested sorts",
+		"max_comments": "durable unique-comment corpus across all requested sorts; each sort consumes a depth-first tree prefix with replies counted inline",
+		"max_requests": "expansion requests shared across all requested sorts: continuation POSTs, then focused-comment recovery GETs",
 		"max_bytes":    "decoded bytes per upstream HTTP response",
 		"timeout":      "single deadline for the complete network retrieval",
 		"limit":        "comment objects returned in the immediate JSON envelope; post and completeness metadata are always returned",

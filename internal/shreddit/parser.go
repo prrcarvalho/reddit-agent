@@ -55,8 +55,29 @@ func ParsePage(r io.Reader, baseURL string) (model.ParseResult, error) {
 	}
 	identityEvidence := false
 	total, totalKnown, err := nonNegativeCount(tree, "totalcomments")
-	if err != nil || !totalKnown {
+	if err != nil || !totalKnown && !postTotalKnown {
 		return model.ParseResult{}, fmt.Errorf("invalid Shreddit comment total")
+	}
+	rootParentID := post.ID
+	rootDepth := 0
+	if !totalKnown {
+		total = postTotal
+		root := findFirst(tree, func(n *html.Node) bool { return n.Type == html.ElementNode && n.Data == "shreddit-comment" })
+		if root != nil {
+			parentID, hasParent := attrPresent(root, "parentid")
+			rawDepth, hasDepth := attrPresent(root, "depth")
+			if hasParent || hasDepth {
+				if hasParent != hasDepth || !commentFullname.MatchString(parentID) {
+					return model.ParseResult{}, fmt.Errorf("invalid focused Shreddit root")
+				}
+				depth, err := strconv.Atoi(rawDepth)
+				if err != nil || depth < 0 {
+					return model.ParseResult{}, fmt.Errorf("invalid focused Shreddit root")
+				}
+				rootParentID = parentID
+				rootDepth = depth
+			}
+		}
 	}
 	if total > result.DeclaredTotal {
 		result.DeclaredTotal = total
@@ -67,7 +88,7 @@ func ParsePage(r io.Reader, baseURL string) (model.ParseResult, error) {
 	} else if exposed {
 		identityEvidence = true
 	}
-	if err := walkTree(tree, post.ID, post.ID, 0, baseURL, post.Subreddit, &identityEvidence, &result); err != nil {
+	if err := walkTree(tree, post.ID, rootParentID, rootDepth, baseURL, post.Subreddit, &identityEvidence, &result); err != nil {
 		return model.ParseResult{}, err
 	}
 	return result, nil
@@ -187,6 +208,7 @@ func walkTree(root *html.Node, threadID, parentID string, depth int, baseURL, su
 				*identityEvidence = true
 			}
 			result.Comments = append(result.Comments, comment)
+			result.Traversal = append(result.Traversal, model.TraversalItem{Comment: &comment})
 			if err := walkTree(child, threadID, comment.ID, depth+1, baseURL, subreddit, identityEvidence, result); err != nil {
 				return err
 			}
@@ -203,7 +225,9 @@ func walkTree(root *html.Node, threadID, parentID string, depth int, baseURL, su
 				if path == "" || cursor == "" {
 					return fmt.Errorf("malformed more-comments element: src and cursor are required")
 				}
-				result.Placeholders = append(result.Placeholders, model.Placeholder{ParentID: parentID, Path: path, Cursor: cursor, Depth: depth, Order: len(result.Placeholders)})
+				placeholder := model.Placeholder{ParentID: parentID, Path: path, Cursor: cursor, Depth: depth, Order: len(result.Placeholders)}
+				result.Placeholders = append(result.Placeholders, placeholder)
+				result.Traversal = append(result.Traversal, model.TraversalItem{Placeholder: &placeholder})
 			}
 		default:
 			if err := walkTree(child, threadID, parentID, depth, baseURL, subreddit, identityEvidence, result); err != nil {
