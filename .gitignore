@@ -1,0 +1,83 @@
+# Build output
+/bin/
+/dist/
+/reddit-agent
+*.test
+coverage.out
+coverage*.html
+
+# Local state
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
+
+# Python discovery leftovers
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Editors and macOS
+.DS_Store
+.idea/
+.vscode/
+
+# Credentials and captured authenticated traffic
+.env
+.env.*
+!.env.example
+.envrc
+*_profile/
+browser_profile/
+chrome_profile/
+chrome_user_data/
+chrome-user-data/
+browser-data/
+user_data_dir/
+**/Default/
+**/Profile [0-9]*/
+**/Cookies
+**/Cookies-journal
+**/Network/Cookies*
+**/Login Data*
+**/Web Data*
+**/History*
+**/Local State
+**/Local Storage/
+**/Session Storage/
+**/playwright/.auth/
+storage_state*.json
+storage-state*.json
+auth_state*.json
+browser_state*.json
+cookies*.json
+cookie_jar*.json
+cookies.txt
+*.cookie
+credentials*.json
+client_secret*.json
+*.har
+*.har.gz
+network.jsonl
+network*.jsonl
+capture*.jsonl
+traffic*.jsonl
+trace*.zip
+data/**/authenticated-browser-discovery/
+*.pem
+*.key
+*.p12
+*.pfx
+.netrc
+
+# Ordinary source fixtures are not ignored by path. Sensitive extensions and
+# capture/state names above remain ignored even when nested in fixture folders.
