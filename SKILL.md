@@ -49,7 +49,7 @@ Use `--sort all` for corpus-wide questions. It unions `confidence`, `new`, `top`
 
 `--limit 1` keeps stdout small; it does not limit the stored corpus.
 
-Bounds are distinct: `--max-comments` limits the durable cross-sort union (1–5000), `--max-requests` limits shared continuation POSTs (0–200), `--max-bytes` limits each decoded response, `--timeout` covers all network retrieval, and `--limit` limits only immediate comment objects. Baseline/challenge GETs are outside the POST budget but remain byte- and deadline-bounded; use `schema thread.fetch` for their exact per-sort limits, defaults, and ranges.
+Bounds are distinct: `--max-comments` limits the durable cross-sort union (1–5000); within each sort it counts a depth-first conversation prefix, including nested replies expanded inline before later siblings. `--max-requests` limits shared expansion requests (continuation POSTs plus focused-comment recovery GETs, 0–200), `--max-bytes` limits each decoded response, `--timeout` covers all network retrieval, and `--limit` limits only immediate comment objects. Baseline/challenge GETs are outside the expansion budget but remain byte- and deadline-bounded; use `schema thread.fetch` for their exact per-sort limits, defaults, and ranges.
 
 ### 2. Prove coverage
 

@@ -231,7 +231,7 @@ Common stop reasons:
 - `exhausted_across_sorts` — the cross-sort union accounts for the declared corpus;
 - `declared_count_mismatch` — traversal ended but Reddit declared more comments than were exposed;
 - `max_comments` / `max_comments_across_sorts` — the configured object budget was reached;
-- `max_requests` / `max_requests_across_sorts` — the shared continuation-POST budget was reached;
+- `max_requests` / `max_requests_across_sorts` — the shared expansion-request budget was reached;
 - `deadline` / `deadline_across_sorts` — the network-retrieval deadline was reached;
 - `expansion_transient` / `expansion_transient_across_sorts` — a continuation failed transiently and may be retried;
 - `expansion_schema` / `expansion_schema_across_sorts` — continuation markup failed strict validation or parsing;
@@ -251,8 +251,8 @@ A deleted comment may still exist as a stable object with an empty body. Preserv
 
 Fetching and prompting are separate concerns.
 
-- `--max-comments` is 1–5000 (default 500) and bounds the durable unique-comment union across all requested sorts.
-- `--max-requests` is 0–200 (default 20) and bounds continuation POSTs shared across every ranking view. Each requested sort can additionally use one post-page GET, one comment-tree GET, and at most one verification-challenge GET; same-origin GET redirects are capped at 10 per GET. These GETs are outside the expansion budget but inside the single retrieval deadline and per-response byte bound.
+- `--max-comments` is 1–5000 (default 500) and bounds the durable unique-comment union across all requested sorts. Within each ranking view, comments are consumed as a depth-first tree prefix: each comment is followed by its visible or expanded replies before the next sibling, and every nested reply counts toward the same bound.
+- `--max-requests` is 0–200 (default 20) and bounds expansion requests shared across every ranking view: continuation POSTs first, then focused-comment GETs used to recover replies omitted from ranking feeds. Each requested sort can additionally use one baseline post-page GET, one comment-tree GET, and at most one verification-challenge GET; same-origin GET redirects are capped at 10 per GET. Baseline GETs are outside the expansion budget but inside the single retrieval deadline and per-response byte bound.
 - `--max-bytes` is 65,536–67,108,864 (default 8,388,608) and bounds decoded bytes separately for each upstream response.
 - `--timeout` is 1s–5m (default 45s) and is one deadline for all network retrieval across requested sorts. Local SQLite persistence follows under a separate 5s busy timeout.
 - `--limit` is 1–2000 (default 100) and bounds immediate comment objects; post and completeness metadata are always returned.

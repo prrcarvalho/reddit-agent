@@ -214,6 +214,10 @@ func (c *Client) FetchAll(ctx context.Context, ref redditurl.Reference, sorts []
 			combined.Comments = append(combined.Comments, comment)
 		}
 	}
+	if !unionTruncated && len(combined.Comments) < declaredTotal {
+		recoveryTruncated := c.recoverFocusedReplies(ctx, ref, &combined, seen, budget, declaredTotal)
+		unionTruncated = unionTruncated || recoveryTruncated
+	}
 
 	finalizeCombined(&combined, ref.ThreadID, declaredTotal)
 	combined.Completeness.Complete = !unionTruncated && allOperationallyExhausted && len(combined.Comments) >= declaredTotal && combined.Completeness.OrphanedComments == 0
@@ -244,11 +248,182 @@ func (c *Client) FetchAll(ctx context.Context, ref redditurl.Reference, sorts []
 	return combined, nil
 }
 
+func (c *Client) recoverFocusedReplies(ctx context.Context, ref redditurl.Reference, combined *model.Snapshot, seen map[string]model.Comment, budget *requestBudget, declaredTotal int) bool {
+	candidates := append([]model.Comment(nil), combined.Comments...)
+	for i := 0; i < len(candidates) && len(combined.Comments) < declaredTotal; i++ {
+		if err := ctx.Err(); err != nil || !budget.take() {
+			break
+		}
+		page, err := c.fetchFocusedPage(ctx, ref, candidates[i].ID)
+		if err != nil {
+			continue
+		}
+		if !rebaseFocusedResult(&page, candidates[i]) {
+			continue
+		}
+		if err := validateCommentBatch(seen, page.Comments); err != nil {
+			continue
+		}
+		if uniqueAfterAppend(seen, page.Comments) > declaredTotal {
+			continue
+		}
+		for _, comment := range page.Comments {
+			if _, exists := seen[comment.ID]; exists {
+				continue
+			}
+			if len(combined.Comments) >= c.maxComments {
+				return true
+			}
+			seen[comment.ID] = comment
+			combined.Comments = append(combined.Comments, comment)
+			candidates = append(candidates, comment)
+		}
+	}
+	return false
+}
+
+func (c *Client) fetchFocusedPage(ctx context.Context, ref redditurl.Reference, commentID string) (model.ParseResult, error) {
+	pageURL, err := focusedPageURL(ref.CanonicalURL, commentID)
+	if err != nil {
+		return model.ParseResult{}, fmt.Errorf("%w: invalid focused comment URL", ErrUpstreamSchema)
+	}
+	pageBody, err := c.get(ctx, resolve(c.base, pageURL.RequestURI()), "text/html")
+	if err != nil {
+		return model.ParseResult{}, err
+	}
+	if isVerificationWall(pageBody) {
+		if !isChallenge(pageBody) {
+			return model.ParseResult{}, fmt.Errorf("%w: unsupported Reddit verification challenge", errTransientAccess)
+		}
+		pageBody, err = c.solveChallenge(ctx, pageURL.EscapedPath(), pageBody)
+		if err != nil {
+			return model.ParseResult{}, err
+		}
+	}
+	if err := validateShredditBody(pageBody); err != nil {
+		return model.ParseResult{}, schemaError("validate focused page", err)
+	}
+	page, err := shreddit.ParsePage(bytes.NewReader(pageBody), "https://www.reddit.com")
+	if err != nil {
+		return model.ParseResult{}, fmt.Errorf("%w: parse focused page: %v", ErrUpstreamSchema, err)
+	}
+	if !strings.EqualFold(page.Post.ID, ref.ThreadID) || !strings.EqualFold(page.Post.Subreddit, ref.Subreddit) {
+		return model.ParseResult{}, fmt.Errorf("%w: focused page identity mismatch", ErrUpstreamSchema)
+	}
+	if len(page.Comments) == 0 || page.Comments[0].ID != commentID {
+		return model.ParseResult{}, fmt.Errorf("%w: focused comment missing from focused page", ErrUpstreamSchema)
+	}
+	return page, nil
+}
+
+func rebaseFocusedResult(page *model.ParseResult, focus model.Comment) bool {
+	if page == nil || len(page.Comments) == 0 || page.Comments[0].ID != focus.ID || page.Comments[0].ParentID != focus.ParentID {
+		return false
+	}
+	delta := focus.Depth - page.Comments[0].Depth
+	rebaseDepth := func(depth int) (int, bool) {
+		depth += delta
+		return depth, depth >= 0 && depth <= 10000
+	}
+	for i := range page.Comments {
+		depth, ok := rebaseDepth(page.Comments[i].Depth)
+		if !ok {
+			return false
+		}
+		page.Comments[i].Depth = depth
+	}
+	for i := range page.Placeholders {
+		depth, ok := rebaseDepth(page.Placeholders[i].Depth)
+		if !ok {
+			return false
+		}
+		page.Placeholders[i].Depth = depth
+	}
+	for _, item := range page.Traversal {
+		if item.Comment != nil {
+			depth, ok := rebaseDepth(item.Comment.Depth)
+			if !ok {
+				return false
+			}
+			item.Comment.Depth = depth
+		}
+		if item.Placeholder != nil {
+			depth, ok := rebaseDepth(item.Placeholder.Depth)
+			if !ok {
+				return false
+			}
+			item.Placeholder.Depth = depth
+		}
+	}
+	return true
+}
+
+func focusedPageURL(canonicalURL, commentID string) (*url.URL, error) {
+	pageURL, err := url.Parse(canonicalURL)
+	if err != nil {
+		return nil, err
+	}
+	if commentID == "" {
+		return pageURL, nil
+	}
+	if !strings.HasPrefix(commentID, "t1_") || len(commentID) <= len("t1_") {
+		return nil, fmt.Errorf("invalid focused comment identity")
+	}
+	commentBase36 := strings.TrimPrefix(commentID, "t1_")
+	for _, r := range commentBase36 {
+		if r < '0' || r > '9' && r < 'a' || r > 'z' {
+			return nil, fmt.Errorf("invalid focused comment identity")
+		}
+	}
+	parts := strings.Split(strings.Trim(pageURL.Path, "/"), "/")
+	if len(parts) != 5 || !strings.EqualFold(parts[0], "r") || !strings.EqualFold(parts[2], "comments") {
+		return nil, fmt.Errorf("invalid canonical post path")
+	}
+	pageURL.Path = "/" + strings.Join(parts[:4], "/") + "/comment/" + commentBase36 + "/"
+	pageURL.RawPath = ""
+	return pageURL, nil
+}
+
 func finalizeCombined(combined *model.Snapshot, threadID string, declaredTotal int) {
+	combined.Comments = orderCommentTree(threadID, combined.Comments)
 	combined.Sort = "all"
 	combined.Completeness.DeclaredTotal = declaredTotal
 	combined.Completeness.FetchedUnique = len(combined.Comments)
 	combined.Completeness.OrphanedComments = countOrphans(threadID, combined.Comments)
+}
+
+func orderCommentTree(threadID string, comments []model.Comment) []model.Comment {
+	children := make(map[string][]model.Comment, len(comments))
+	for _, comment := range comments {
+		children[comment.ParentID] = append(children[comment.ParentID], comment)
+	}
+
+	ordered := make([]model.Comment, 0, len(comments))
+	emitted := make(map[string]bool, len(comments))
+	var appendBranch func(string)
+	appendBranch = func(parentID string) {
+		for _, comment := range children[parentID] {
+			if emitted[comment.ID] {
+				continue
+			}
+			emitted[comment.ID] = true
+			comment.Order = len(ordered)
+			ordered = append(ordered, comment)
+			appendBranch(comment.ID)
+		}
+	}
+
+	appendBranch(threadID)
+	for _, comment := range comments {
+		if emitted[comment.ID] {
+			continue
+		}
+		emitted[comment.ID] = true
+		comment.Order = len(ordered)
+		ordered = append(ordered, comment)
+		appendBranch(comment.ID)
+	}
+	return ordered
 }
 
 func failureAcrossSortsReason(err error, constituentStops map[string]bool, orphaned int) string {
@@ -294,7 +469,7 @@ func (c *Client) fetch(ctx context.Context, ref redditurl.Reference, sort string
 		return model.Snapshot{}, fmt.Errorf("%w: invalid comment sort", ErrPermanent)
 	}
 	started := time.Now().UTC()
-	pagePath, err := url.Parse(validatedRef.CanonicalURL)
+	pagePath, err := focusedPageURL(validatedRef.CanonicalURL, ref.FocusCommentID)
 	if err != nil {
 		return model.Snapshot{}, fmt.Errorf("%w: parse canonical post URL: %v", ErrPermanent, err)
 	}
@@ -342,6 +517,30 @@ func (c *Client) fetch(ctx context.Context, ref redditurl.Reference, sort string
 	if commentsErr != nil {
 		return model.Snapshot{}, fmt.Errorf("fetch comment tree: %w", commentsErr)
 	}
+	initialIDs := make(map[string]model.Comment, len(initial.Comments))
+	for _, comment := range initial.Comments {
+		initialIDs[comment.ID] = comment
+	}
+	if focus, exists := initialIDs[ref.FocusCommentID]; ref.FocusCommentID != "" && exists {
+		if !rebaseFocusedResult(&pageResult, focus) {
+			return model.Snapshot{}, fmt.Errorf("%w: invalid focused-page context", ErrUpstreamSchema)
+		}
+	}
+	if err := validateCommentBatch(initialIDs, pageResult.Comments); err != nil {
+		return model.Snapshot{}, fmt.Errorf("%w: conflicting page and comment-tree identity", ErrUpstreamSchema)
+	}
+	for _, item := range pageResult.Traversal {
+		if item.Comment == nil {
+			continue
+		}
+		comment := *item.Comment
+		if _, exists := initialIDs[comment.ID]; exists {
+			continue
+		}
+		initialIDs[comment.ID] = comment
+		initial.Comments = append(initial.Comments, comment)
+		initial.Traversal = append(initial.Traversal, model.TraversalItem{Comment: &comment})
+	}
 	if !initial.DeclaredTotalKnown {
 		return model.Snapshot{}, fmt.Errorf("%w: no valid declared comment total", ErrUpstreamSchema)
 	}
@@ -349,34 +548,18 @@ func (c *Client) fetch(ctx context.Context, ref redditurl.Reference, sort string
 		return model.Snapshot{}, fmt.Errorf("%w: initial comments exceed the declared total", ErrUpstreamSchema)
 	}
 
-	comments := make([]model.Comment, 0, min(len(initial.Comments), c.maxComments))
-	byID := make(map[string]model.Comment, min(len(initial.Comments), c.maxComments))
-	appendUnique := func(items []model.Comment) (bool, error) {
-		if err := validateCommentBatch(byID, items); err != nil {
-			return false, err
-		}
-		truncated := false
-		for _, item := range items {
-			if _, exists := byID[item.ID]; exists {
-				continue
-			}
-			if len(comments) >= c.maxComments {
-				truncated = true
-				continue
-			}
-			item.Order = len(comments)
-			comments = append(comments, item)
-			byID[item.ID] = item
-		}
-		return truncated, nil
-	}
-	commentsTruncated, err := appendUnique(initial.Comments)
-	if err != nil {
+	known := make(map[string]model.Comment, len(initial.Comments))
+	if err := validateCommentBatch(known, initial.Comments); err != nil {
 		return model.Snapshot{}, fmt.Errorf("%w: conflicting comment identity", ErrUpstreamSchema)
 	}
-	queue := append([]model.Placeholder(nil), initial.Placeholders...)
+	for _, comment := range initial.Comments {
+		known[comment.ID] = comment
+	}
+	comments := make([]model.Comment, 0, min(len(initial.Comments), c.maxComments))
+	emitted := make(map[string]bool, min(len(initial.Comments), c.maxComments))
+	pending := append([]model.TraversalItem(nil), initial.Traversal...)
 	seenPlaceholder := make(map[string]bool)
-	for _, p := range queue {
+	for _, p := range initial.Placeholders {
 		key := placeholderKey(p)
 		if seenPlaceholder[key] {
 			return model.Snapshot{}, fmt.Errorf("%w: repeated initial continuation", ErrUpstreamSchema)
@@ -386,78 +569,109 @@ func (c *Client) fetch(ctx context.Context, ref redditurl.Reference, sort string
 
 	manifest := model.Completeness{DeclaredTotal: initial.DeclaredTotal}
 	stopReason := "exhausted"
-	if commentsTruncated || len(comments) >= c.maxComments && (len(queue) > 0 || manifest.DeclaredTotal > len(comments)) {
-		stopReason = "max_comments"
-	}
-	for len(queue) > 0 && stopReason == "exhausted" {
+	failedPlaceholders := 0
+	schemaFailed := false
+	for len(pending) > 0 && stopReason == "exhausted" {
+		item := pending[0]
+		pending = pending[1:]
+		if item.Comment != nil {
+			comment := *item.Comment
+			if emitted[comment.ID] {
+				continue
+			}
+			if len(comments) >= c.maxComments {
+				pending = append([]model.TraversalItem{item}, pending...)
+				stopReason = "max_comments"
+				break
+			}
+			comment.Order = len(comments)
+			comments = append(comments, comment)
+			emitted[comment.ID] = true
+			if len(comments) >= c.maxComments && (len(pending) > 0 || manifest.DeclaredTotal > len(comments)) {
+				stopReason = "max_comments"
+			}
+			continue
+		}
+		if item.Placeholder == nil {
+			return model.Snapshot{}, fmt.Errorf("%w: invalid empty traversal item", ErrUpstreamSchema)
+		}
 		if len(comments) >= c.maxComments {
+			pending = append([]model.TraversalItem{item}, pending...)
 			stopReason = "max_comments"
 			break
 		}
 		if err := ctx.Err(); err != nil {
+			pending = append([]model.TraversalItem{item}, pending...)
 			stopReason = expansionStopReason(ctx, err)
 			break
 		}
 		if !budget.take() {
+			pending = append([]model.TraversalItem{item}, pending...)
 			stopReason = "max_requests"
 			break
 		}
-		placeholder := queue[0]
-		queue = queue[1:]
+		placeholder := *item.Placeholder
 		manifest.MoreAttempted++
 		body, err := c.postMore(ctx, placeholder, ref.CanonicalURL, ref.Subreddit, ref.ThreadID, sort)
 		if err != nil {
 			manifest.FailedMore++
-			queue = append([]model.Placeholder{placeholder}, queue...)
+			if expansionStopReason(ctx, err) == "expansion_schema" {
+				failedPlaceholders++
+				schemaFailed = true
+				continue
+			}
+			pending = append([]model.TraversalItem{item}, pending...)
 			stopReason = expansionStopReason(ctx, err)
 			break
 		}
 		if err := validateShredditBody(body); err != nil {
 			manifest.FailedMore++
-			queue = append([]model.Placeholder{placeholder}, queue...)
-			stopReason = expansionStopReason(ctx, schemaError("validate continuation", err))
+			wrapped := schemaError("validate continuation", err)
+			if expansionStopReason(ctx, wrapped) == "expansion_schema" {
+				failedPlaceholders++
+				schemaFailed = true
+				continue
+			}
+			pending = append([]model.TraversalItem{item}, pending...)
+			stopReason = expansionStopReason(ctx, wrapped)
 			break
 		}
 		parsed, err := shreddit.ParseFragmentFor(bytes.NewReader(body), ref.ThreadID, ref.Subreddit, placeholder.ParentID, placeholder.Depth, "https://www.reddit.com")
 		if err != nil {
 			manifest.FailedMore++
-			queue = append([]model.Placeholder{placeholder}, queue...)
-			stopReason = expansionStopReason(ctx, fmt.Errorf("%w: parse continuation", ErrUpstreamSchema))
-			break
+			failedPlaceholders++
+			schemaFailed = true
+			continue
 		}
 		if parsed.DeclaredTotalKnown && parsed.DeclaredTotal > manifest.DeclaredTotal {
 			manifest.DeclaredTotal = parsed.DeclaredTotal
 		}
-		if hasRepeatedPlaceholder(seenPlaceholder, parsed.Placeholders) || uniqueAfterAppend(byID, parsed.Comments) > manifest.DeclaredTotal {
+		if hasRepeatedPlaceholder(seenPlaceholder, parsed.Placeholders) || uniqueAfterAppend(known, parsed.Comments) > manifest.DeclaredTotal || validateCommentBatch(known, parsed.Comments) != nil {
 			manifest.FailedMore++
-			queue = append([]model.Placeholder{placeholder}, queue...)
-			stopReason = "expansion_schema"
-			break
+			failedPlaceholders++
+			schemaFailed = true
+			continue
 		}
-		batchTruncated, err := appendUnique(parsed.Comments)
-		if err != nil {
-			manifest.FailedMore++
-			queue = append([]model.Placeholder{placeholder}, queue...)
-			stopReason = "expansion_schema"
-			break
+		for _, comment := range parsed.Comments {
+			known[comment.ID] = comment
 		}
 		manifest.MoreSucceeded++
 		for _, next := range parsed.Placeholders {
 			key := placeholderKey(next)
 			if !seenPlaceholder[key] {
 				seenPlaceholder[key] = true
-				queue = append(queue, next)
 			}
 		}
-		if batchTruncated {
-			stopReason = "max_comments"
-			break
-		}
+		pending = append(append([]model.TraversalItem(nil), parsed.Traversal...), pending...)
 	}
 
+	comments = orderCommentTree(ref.ThreadID, comments)
 	manifest.FetchedUnique = len(comments)
-	manifest.UnresolvedMore = len(queue)
+	manifest.UnresolvedMore = failedPlaceholders + unresolvedTraversalPlaceholders(pending)
 	manifest.OrphanedComments = countOrphans(ref.ThreadID, comments)
+	if stopReason == "exhausted" && schemaFailed {
+		stopReason = "expansion_schema"
+	}
 	if stopReason == "exhausted" && manifest.UnresolvedMore == 0 {
 		if manifest.DeclaredTotal > 0 && manifest.FetchedUnique < manifest.DeclaredTotal {
 			stopReason = "declared_count_mismatch"
@@ -477,6 +691,16 @@ func (c *Client) fetch(ctx context.Context, ref redditurl.Reference, sort string
 		FocusCommentID: ref.FocusCommentID,
 		Completeness:   manifest,
 	}, nil
+}
+
+func unresolvedTraversalPlaceholders(items []model.TraversalItem) int {
+	count := 0
+	for _, item := range items {
+		if item.Placeholder != nil {
+			count++
+		}
+	}
+	return count
 }
 
 func placeholderKey(p model.Placeholder) string {
@@ -585,14 +809,49 @@ func (c *Client) postMore(ctx context.Context, p model.Placeholder, referer, sub
 }
 
 func validContinuationQuery(q url.Values) bool {
-	if len(q) != 2 || len(q["sort"]) != 1 || len(q["startingDepth"]) != 1 {
+	if len(q["sort"]) != 1 || len(q["startingDepth"]) != 1 {
 		return false
+	}
+	for key, values := range q {
+		switch key {
+		case "sort", "startingDepth", "commentParentPositions", "commentPositionOffset":
+			if len(values) != 1 {
+				return false
+			}
+		default:
+			return false
+		}
 	}
 	if !validSort(q.Get("sort")) {
 		return false
 	}
 	depth, err := strconv.Atoi(q.Get("startingDepth"))
-	return err == nil && depth >= 0 && depth <= 10000
+	if err != nil || depth < 0 || depth > 10000 {
+		return false
+	}
+	positions, hasPositions := q["commentParentPositions"]
+	if hasPositions {
+		parts := strings.Split(positions[0], ",")
+		if depth == 0 || len(parts) != depth {
+			return false
+		}
+		for _, part := range parts {
+			position, err := strconv.Atoi(part)
+			if err != nil || position < 0 || position > 10000 {
+				return false
+			}
+		}
+	}
+	if offsets, hasOffset := q["commentPositionOffset"]; hasOffset {
+		if !hasPositions {
+			return false
+		}
+		offset, err := strconv.Atoi(offsets[0])
+		if err != nil || offset < 0 || offset > 10000 {
+			return false
+		}
+	}
+	return true
 }
 
 func validSort(sort string) bool {

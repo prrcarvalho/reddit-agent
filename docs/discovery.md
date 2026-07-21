@@ -44,9 +44,9 @@ Accept: text/vnd.reddit.partial+html
 cursor={opaque_cursor}
 ```
 
-The exact relative continuation path and cursor are supplied by a `faceplate-partial.more-comments-partial` element. The client requires a canonical relative route whose subreddit, thread fullname, and sort match the active request. It rejects encoded/traversal variants, extra query fields, and every redirect before another continuation request can be sent.
+The exact relative continuation path and cursor are supplied by a `faceplate-partial.more-comments-partial` element. The client requires a canonical relative route whose subreddit, thread fullname, and sort match the active request. In addition to `sort` and `startingDepth`, it accepts Reddit's optional `commentParentPositions` and `commentPositionOffset` fields only after validating their cardinality and bounded nonnegative integer values. It rejects encoded/traversal variants, unknown or malformed query fields, and every redirect before another continuation request can be sent.
 
-The continuation budget counts only these POSTs and is shared across sorts. Each sort can also issue one post-page GET, one comment-tree GET, and at most one verification-challenge GET; same-origin GET redirect chains stop before an eleventh redirect. Every response is independently byte-bounded, and all network work shares the command deadline.
+The expansion budget is shared across sorts. It counts these continuation POSTs first, then focused-comment GETs used to recover nested replies omitted from ranking feeds. Each sort can also issue one baseline post-page GET, one comment-tree GET, and at most one verification-challenge GET outside that budget; same-origin GET redirect chains stop before an eleventh redirect. Every response is independently byte-bounded, and all network work shares the command deadline.
 
 The current read-only workflow does not accept Reddit credentials, preload authenticated cookies, send bearer tokens, vote, post, edit, delete, or moderate. Its in-memory cookie jar may return anonymous cookies that Reddit sets during the same bounded fetch or verification exchange; nothing is persisted.
 
@@ -85,7 +85,7 @@ Comment bodies are read from the comment's slotted rich-text content while neste
 <faceplate-partial class="more-comments-partial" src="/svc/shreddit/more-comments/..."><input name="cursor" value="..."></faceplate-partial>
 ```
 
-The parent comment, route, and opaque cursor are preserved so expanded comments can be attached to the correct branch.
+The parent comment, route, and opaque cursor are preserved so expanded comments can be attached to the correct branch. Comments and continuation markers also share one traversal sequence, so a continuation is expanded at its tree position before later siblings consume the comment budget.
 
 ## Completeness model
 

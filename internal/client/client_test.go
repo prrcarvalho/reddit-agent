@@ -103,6 +103,72 @@ func TestFetchSolvesChallengeAndExpandsComments(t *testing.T) {
 	}
 }
 
+func TestFetchKeepsNestedRepliesPresentOnlyOnPostPage(t *testing.T) {
+	t.Parallel()
+	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="3">` +
+		`<shreddit-comment-tree post-id="t3_abc123" totalcomments="3">` +
+		`<shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_child"><shreddit-comment thingid="t1_pageonly"></shreddit-comment></shreddit-comment></shreddit-comment>` +
+		`</shreddit-comment-tree></shreddit-post>`
+	partial := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="3">` +
+		`<shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_child"></shreddit-comment></shreddit-comment>` +
+		`</shreddit-comment-tree>`
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/") {
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, partial)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, page)
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/page_reply/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10}, handler).Fetch(context.Background(), ref, "confidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"t1_parent", "t1_child", "t1_pageonly"}
+	if len(got.Comments) != len(want) {
+		t.Fatalf("comments=%#v, want ids %v", got.Comments, want)
+	}
+	for i, id := range want {
+		if got.Comments[i].ID != id || got.Comments[i].Order != i {
+			t.Fatalf("comment[%d]=%#v, want id=%s order=%d", i, got.Comments[i], id, i)
+		}
+	}
+	if !got.Completeness.Complete {
+		t.Fatalf("Completeness=%#v, want complete merged corpus", got.Completeness)
+	}
+}
+
+func TestFetchUsesFocusedCommentPermalink(t *testing.T) {
+	t.Parallel()
+	var focusedPageRequested bool
+	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="2"><shreddit-comment-tree post-id="t3_abc123" totalcomments="2"><shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_reply"></shreddit-comment></shreddit-comment></shreddit-comment-tree></shreddit-post>`
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/") {
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, `<shreddit-comment-tree post-id="t3_abc123" totalcomments="2"><shreddit-comment thingid="t1_parent"></shreddit-comment></shreddit-comment-tree>`)
+			return
+		}
+		focusedPageRequested = r.URL.Path == "/r/golang/comments/abc123/comment/parent/"
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, page)
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/focused/parent/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10}, handler).Fetch(context.Background(), ref, "confidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !focusedPageRequested {
+		t.Fatal("Fetch did not request the focused comment permalink")
+	}
+	if len(got.Comments) != 2 || got.Comments[1].ID != "t1_reply" {
+		t.Fatalf("Comments=%#v, want focused-page reply", got.Comments)
+	}
+}
+
 func TestFetchAllUnionsCommentsAcrossSorts(t *testing.T) {
 	t.Parallel()
 	page := `<!doctype html><html><body><shreddit-post id="t3_abc123" subreddit-name="golang" post-title="Across sorts" permalink="/r/golang/comments/abc123/across_sorts/" comment-count="3"></shreddit-post></body></html>`
@@ -158,6 +224,125 @@ func TestFetchAllUnionsCommentsAcrossSorts(t *testing.T) {
 	}
 }
 
+func TestFetchAllOrdersLaterSortRepliesUnderTheirParent(t *testing.T) {
+	t.Parallel()
+	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="4"></shreddit-post>`
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/") {
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			if r.URL.Query().Get("sort") == "new" {
+				io.WriteString(w, `<shreddit-comment-tree post-id="t3_abc123" totalcomments="4"><shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_reply"><shreddit-comment thingid="t1_nested"></shreddit-comment></shreddit-comment></shreddit-comment></shreddit-comment-tree>`)
+				return
+			}
+			io.WriteString(w, `<shreddit-comment-tree post-id="t3_abc123" totalcomments="4"><shreddit-comment thingid="t1_parent"></shreddit-comment><shreddit-comment thingid="t1_sibling"></shreddit-comment></shreddit-comment-tree>`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, page)
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/tree_order/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10}, handler).FetchAll(context.Background(), ref, []string{"confidence", "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"t1_parent", "t1_reply", "t1_nested", "t1_sibling"}
+	if len(got.Comments) != len(want) {
+		t.Fatalf("comments=%#v, want ids %v", got.Comments, want)
+	}
+	for i, id := range want {
+		if got.Comments[i].ID != id || got.Comments[i].Order != i {
+			t.Fatalf("comment[%d]=%#v, want id=%s order=%d", i, got.Comments[i], id, i)
+		}
+	}
+}
+
+func TestFetchAllRecoversNestedRepliesFromFocusedParentPages(t *testing.T) {
+	t.Parallel()
+	postPage := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="4"></shreddit-post>`
+	initialTree := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="4">` +
+		`<shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_child"></shreddit-comment></shreddit-comment>` +
+		`<shreddit-comment thingid="t1_sibling"></shreddit-comment></shreddit-comment-tree>`
+	focusedTree := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="4">` +
+		`<shreddit-comment-tree post-id="t3_abc123">` +
+		`<shreddit-comment thingid="t1_child" parentid="t1_parent" depth="0"><shreddit-comment thingid="t1_missing" parentid="t1_child" depth="1"></shreddit-comment></shreddit-comment>` +
+		`</shreddit-comment-tree></shreddit-post>`
+	var focusedChild bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/"):
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, initialTree)
+		case r.URL.Path == "/r/golang/comments/abc123/comment/child/":
+			focusedChild = true
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, focusedTree)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, postPage)
+		}
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/recover/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10, MaxRequests: 10}, handler).FetchAll(context.Background(), ref, []string{"confidence", "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"t1_parent", "t1_child", "t1_missing", "t1_sibling"}
+	if !focusedChild {
+		t.Fatal("FetchAll did not request the focused child page")
+	}
+	if len(got.Comments) != len(want) {
+		t.Fatalf("comments=%#v, want ids %v", got.Comments, want)
+	}
+	for i, id := range want {
+		if got.Comments[i].ID != id || got.Comments[i].Order != i {
+			t.Fatalf("comment[%d]=%#v, want id=%s order=%d", i, got.Comments[i], id, i)
+		}
+	}
+	if got.Comments[2].Depth != 2 {
+		t.Fatalf("recovered depth=%d, want global depth 2", got.Comments[2].Depth)
+	}
+	if !got.Completeness.Complete || got.Completeness.StopReason != "exhausted_across_sorts" {
+		t.Fatalf("Completeness=%#v, want recovered complete corpus", got.Completeness)
+	}
+}
+
+func TestFetchAllSkipsConflictingFocusedPageAndContinues(t *testing.T) {
+	t.Parallel()
+	postPage := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="3"></shreddit-post>`
+	initialTree := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="3"><shreddit-comment thingid="t1_parent"><shreddit-comment thingid="t1_child"></shreddit-comment></shreddit-comment></shreddit-comment-tree>`
+	conflictingParentPage := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="3"><shreddit-comment-tree post-id="t3_abc123"><shreddit-comment thingid="t1_parent" parentid="t1_wrong" depth="1"></shreddit-comment></shreddit-comment-tree></shreddit-post>`
+	childPage := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="3"><shreddit-comment-tree post-id="t3_abc123"><shreddit-comment thingid="t1_child" parentid="t1_parent" depth="1"><shreddit-comment thingid="t1_reply" parentid="t1_child" depth="2"></shreddit-comment></shreddit-comment></shreddit-comment-tree></shreddit-post>`
+	var childRequested bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/"):
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, initialTree)
+		case r.URL.Path == "/r/golang/comments/abc123/comment/parent/":
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, conflictingParentPage)
+		case r.URL.Path == "/r/golang/comments/abc123/comment/child/":
+			childRequested = true
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, childPage)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, postPage)
+		}
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/recover_conflict/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10, MaxRequests: 10}, handler).FetchAll(context.Background(), ref, []string{"confidence"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !childRequested || len(got.Comments) != 3 || got.Comments[2].ID != "t1_reply" {
+		t.Fatalf("childRequested=%v Comments=%#v", childRequested, got.Comments)
+	}
+}
+
 func TestFetchAllDoesNotClaimCompleteWhenCrossSortUnionHitsObjectLimit(t *testing.T) {
 	t.Parallel()
 	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="3"></shreddit-post>`
@@ -206,6 +391,50 @@ func TestFetchStopsAtExplicitRequestBudget(t *testing.T) {
 	}
 	if got.Completeness.Complete || got.Completeness.StopReason != "max_requests" || got.Completeness.UnresolvedMore != 1 {
 		t.Fatalf("Completeness = %#v", got.Completeness)
+	}
+}
+
+func TestFetchContinuesAfterMalformedContinuation(t *testing.T) {
+	t.Parallel()
+	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="2"></shreddit-post>`
+	fragment := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="2">` +
+		`<shreddit-comment thingid="t1_one"></shreddit-comment>` +
+		`<faceplate-partial class="more-comments-partial" src="/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&amp;startingDepth=0"><input name="cursor" value="bad"></faceplate-partial>` +
+		`<faceplate-partial class="more-comments-partial" src="/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&amp;startingDepth=0"><input name="cursor" value="good"></faceplate-partial>` +
+		`</shreddit-comment-tree>`
+	var goodCalled bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/more-comments/"):
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			if r.Form.Get("cursor") == "bad" {
+				io.WriteString(w, `<html><body>changed upstream</body></html>`)
+				return
+			}
+			goodCalled = true
+			io.WriteString(w, `<shreddit-comment-tree post-id="t3_abc123" totalcomments="2"><shreddit-comment thingid="t1_two"></shreddit-comment></shreddit-comment-tree>`)
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/"):
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, fragment)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, page)
+		}
+	})
+
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/continue/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 10, MaxRequests: 10}, handler).Fetch(context.Background(), ref, "confidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !goodCalled || len(got.Comments) != 2 || got.Comments[1].ID != "t1_two" {
+		t.Fatalf("goodCalled=%v Comments=%#v", goodCalled, got.Comments)
+	}
+	if got.Completeness.StopReason != "expansion_schema" || got.Completeness.FailedMore != 1 || got.Completeness.MoreSucceeded != 1 || got.Completeness.UnresolvedMore != 1 {
+		t.Fatalf("Completeness=%#v", got.Completeness)
 	}
 }
 
@@ -269,6 +498,15 @@ func TestPostMoreRejectsNoncanonicalAndTraversalPaths(t *testing.T) {
 		"/svc/shreddit/more-comments/rust/t3_abc123?sort=CONFIDENCE&startingDepth=1",
 		"/svc/shreddit/more-comments/golang/t3_other?sort=CONFIDENCE&startingDepth=1",
 		"/svc/shreddit/more-comments/golang/t3_abc123?sort=NEW&startingDepth=1",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&unknown=0",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=0,0",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=-1",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=word",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=0&commentParentPositions=1",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentPositionOffset=1",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=0&commentPositionOffset=-1",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=0&commentPositionOffset=word",
+		"/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=1&commentParentPositions=0&commentPositionOffset=1&commentPositionOffset=2",
 	} {
 		_, err := c.postMore(context.Background(), model.Placeholder{Path: path, Cursor: "cursor"}, "https://www.reddit.com/", "golang", "t3_abc123", "confidence")
 		if err == nil {
@@ -300,6 +538,24 @@ func TestPostMoreRejectsContinuationRedirect(t *testing.T) {
 	}
 	if outsideRoute {
 		t.Fatal("redirect caused a continuation request outside the allowed route")
+	}
+}
+
+func TestPostMoreAcceptsRedditCommentPositionParameters(t *testing.T) {
+	t.Parallel()
+	var called bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+		io.WriteString(w, `<shreddit-comment-tree post-id="t3_abc123" totalcomments="0"></shreddit-comment-tree>`)
+	})
+	c := clientForHandler(Options{}, handler)
+	path := "/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&startingDepth=3&commentPositionOffset=1&commentParentPositions=0,0,0"
+	if _, err := c.postMore(context.Background(), model.Placeholder{Path: path, Cursor: "cursor", Depth: 3}, "https://www.reddit.com/", "golang", "t3_abc123", "confidence"); err != nil {
+		t.Fatalf("postMore rejected Reddit comment position parameters: %v", err)
+	}
+	if !called {
+		t.Fatal("postMore rejected the continuation before sending it")
 	}
 }
 
@@ -550,6 +806,54 @@ func TestFetchEnforcesMaxCommentsOnInitialAndExpansionBatches(t *testing.T) {
 				t.Fatalf("moreCalled=%v, want %v", moreCalled, tc.wantMore)
 			}
 		})
+	}
+}
+
+func TestFetchExpandsRepliesInlineBeforeLaterTopLevelComments(t *testing.T) {
+	t.Parallel()
+	page := `<shreddit-post id="t3_abc123" subreddit-name="golang" comment-count="5"></shreddit-post>`
+	initial := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="5">` +
+		`<shreddit-comment thingid="t1_a"><faceplate-partial class="more-comments-partial" src="/svc/shreddit/more-comments/golang/t3_abc123?sort=CONFIDENCE&amp;startingDepth=1&amp;commentParentPositions=0"><input name="cursor" value="replies-a"></faceplate-partial></shreddit-comment>` +
+		`<shreddit-comment thingid="t1_b"></shreddit-comment>` +
+		`<shreddit-comment thingid="t1_c"></shreddit-comment>` +
+		`</shreddit-comment-tree>`
+	more := `<shreddit-comment-tree post-id="t3_abc123" totalcomments="5">` +
+		`<shreddit-comment thingid="t1_a1"><shreddit-comment thingid="t1_a2"></shreddit-comment></shreddit-comment>` +
+		`</shreddit-comment-tree>`
+	var moreCalled bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/more-comments/"):
+			moreCalled = true
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, more)
+		case strings.HasPrefix(r.URL.Path, "/svc/shreddit/comments/"):
+			w.Header().Set("Content-Type", "text/vnd.reddit.partial+html")
+			io.WriteString(w, initial)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, page)
+		}
+	})
+	ref, _ := redditurl.Parse("https://www.reddit.com/r/golang/comments/abc123/ordered/")
+	got, err := clientForHandler(Options{Timeout: time.Second, MaxComments: 3, MaxRequests: 1}, handler).Fetch(context.Background(), ref, "confidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !moreCalled {
+		t.Fatal("Fetch did not expand the earlier comment's replies before consuming the object limit")
+	}
+	want := []string{"t1_a", "t1_a1", "t1_a2"}
+	if len(got.Comments) != len(want) {
+		t.Fatalf("comment count=%d, want %d: %#v", len(got.Comments), len(want), got.Comments)
+	}
+	for i, id := range want {
+		if got.Comments[i].ID != id || got.Comments[i].Order != i {
+			t.Fatalf("comment[%d]=%#v, want id=%s order=%d", i, got.Comments[i], id, i)
+		}
+	}
+	if got.Completeness.StopReason != "max_comments" || got.Completeness.FetchedUnique != 3 || got.Completeness.MoreAttempted != 1 || got.Completeness.MoreSucceeded != 1 {
+		t.Fatalf("Completeness=%#v", got.Completeness)
 	}
 }
 
